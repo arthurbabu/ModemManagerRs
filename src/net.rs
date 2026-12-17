@@ -200,6 +200,7 @@ static CMD_BUF: StaticCell<[u8; 1024]> = StaticCell::new();
 /// [`CellularNetworkTask`]. See the module docs for what "pause"/"status"
 /// actually mean here (not a live escape/resume, not a live RSSI poll).
 pub struct CellularNetwork {
+    iface: embassy_net::iface::Iface<'static>,
     control: &'static ControlSignal,
     shutdown_done: &'static DoneSignal,
     status: &'static StatusCell,
@@ -207,9 +208,14 @@ pub struct CellularNetwork {
 }
 
 impl CellularNetwork {
+    /// PPP network interface handle (`wait_config_up`, `is_link_up`, `is_config_up`, `ip_addrs`).
+    pub fn iface(&self) -> embassy_net::iface::Iface<'static> {
+        self.iface
+    }
+
     /// Last-known signal status (see the module docs: cached, not live).
     pub fn status(&self) -> NetworkStatus {
-        self.status.lock(Cell::get)
+        self.status.lock(|c| c.get())
     }
 
     /// Request a pause: the task stops driving PPP and powers the modem
@@ -262,8 +268,8 @@ pub struct CellularNetworkTask<'d, S: OpenSerial, P: OutputPin> {
     /// session cycling, so `run()` drives it concurrently with the
     /// reconnect loop via `select` rather than the caller spawning it
     /// separately.
-    net_runner: embassy_net::Runner<'d, embassy_net_ppp::Device<'d>>,
-    stack: embassy_net::Stack<'d>,
+    net_runner: embassy_net::Runner<'d>,
+    iface: embassy_net::iface::Iface<'d>,
     control: &'static ControlSignal,
     shutdown_done: &'static DoneSignal,
     status: &'static StatusCell,
@@ -273,11 +279,9 @@ pub struct CellularNetworkTask<'d, S: OpenSerial, P: OutputPin> {
     initial_transport: Option<Duplex<S::Reader, S::Writer>>,
 }
 
-/// Push the `Ipv4Status` delivered on IPCP completion into `stack`.
-fn apply_ipv4_up(stack: embassy_net::Stack<'_>, status: embassy_net_ppp::Ipv4Status) {
-    if let Some(cfg) = ppp::ppp_ipv4_to_stack_config(status) {
-        stack.set_config_v4(cfg);
-    }
+/// Push the `Ipv4Status` delivered on IPCP completion onto `iface`.
+fn apply_ipv4_up(iface: embassy_net::iface::Iface<'_>, status: embassy_net_ppp::Ipv4Status) {
+    ppp::apply_ppp_ipv4_status(iface, status);
 }
 
 /// Outcome of one session-setup attempt (see [`run_session`]).
@@ -408,7 +412,7 @@ impl<'d, S: OpenSerial, P: OutputPin> CellularNetworkTask<'d, S, P> {
             config,
             mut ppp_runner,
             mut net_runner,
-            stack,
+            iface,
             control,
             shutdown_done,
             status,
@@ -477,28 +481,33 @@ impl<'d, S: OpenSerial, P: OutputPin> CellularNetworkTask<'d, S, P> {
                     password: b"",
                 };
                 let run_fut =
-                    ppp_runner.run(transport, ppp_config, |ipv4| apply_ipv4_up(stack, ipv4));
+                    ppp_runner.run(transport, ppp_config, |ipv4| apply_ipv4_up(iface, ipv4));
 
                 match select(run_fut, control.wait()).await {
                     Either::First(result) => {
+                        ppp::clear_ppp_ipv4_status(iface);
                         warn!("PPP link ended: {:?}; reconnecting...", fmt_dbg!(result));
                         Timer::after(backoff).await;
                         backoff = core::cmp::min(backoff * 2, BACKOFF_MAX);
                     }
                     Either::Second(Control::Shutdown) => {
+                        ppp::clear_ppp_ipv4_status(iface);
                         shutdown_done.signal(());
                         return;
                     }
-                    Either::Second(Control::Pause) => loop {
-                        match control.wait().await {
-                            Control::Resume => break,
-                            Control::Shutdown => {
-                                shutdown_done.signal(());
-                                return;
+                    Either::Second(Control::Pause) => {
+                        ppp::clear_ppp_ipv4_status(iface);
+                        loop {
+                            match control.wait().await {
+                                Control::Resume => break,
+                                Control::Shutdown => {
+                                    shutdown_done.signal(());
+                                    return;
+                                }
+                                Control::Pause => continue,
                             }
-                            Control::Pause => continue,
                         }
-                    },
+                    }
                     Either::Second(Control::Resume) => {
                         // Not paused; nothing to do.
                     }
@@ -579,7 +588,7 @@ impl CellularNetwork {
         };
         let client = client_slot.expect("run_session always fills client_slot on success");
 
-        let (stack, ppp_runner, net_runner) = ppp::new_stack(ppp_resources, seed);
+        let (stack, iface, ppp_runner, net_runner) = ppp::new_stack(ppp_resources, seed);
 
         let task = CellularNetworkTask {
             serial_factory,
@@ -589,7 +598,7 @@ impl CellularNetwork {
             config,
             ppp_runner,
             net_runner,
-            stack,
+            iface,
             control: &CONTROL,
             shutdown_done: &SHUTDOWN_DONE,
             status: &STATUS,
@@ -597,6 +606,7 @@ impl CellularNetwork {
         };
 
         let handle = CellularNetwork {
+            iface,
             control: &CONTROL,
             shutdown_done: &SHUTDOWN_DONE,
             status: &STATUS,

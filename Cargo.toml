@@ -40,14 +40,14 @@ embedded-io = "0.7.1"
 # `std` (any executor -- tokio in the examples) and `embassy` (`no_std`). Only
 # `embassy-time`'s backend (selected via feature, below) and how the caller
 # wires up serial I/O differ between the two.
-embassy-time = "0.5.1"
+embassy-time = "0.5.2"
 embedded-io-async = "0.7.0"
 # `embedded-nal-async` exposes the async TCP-socket traits the modem sockets
 # (`tcp`) implement.
 embedded-nal-async = "0.9.0"
 # `embassy-sync` provides the async Mutex used to share the modem between the
 # socket client and its open connections.
-embassy-sync = "0.8.0"
+embassy-sync = "0.9.0"
 defmt = { version = "1.1.1", optional = true}
 heapless = { version = "0.9.3", default-features = false}
 
@@ -57,7 +57,7 @@ heapless = { version = "0.9.3", default-features = false}
 # of the modem's own AT-command-driven socket engine (`tcp`, above). Written
 # once, generic over both runtimes, same as the rest of the driver.
 embassy-net = { version = "0.9.1", optional = true, default-features = false, features = [
-    "proto-ipv4",
+    "ipv4",
     "medium-ip",
     "tcp",
     "udp",

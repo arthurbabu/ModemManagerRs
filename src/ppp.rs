@@ -159,42 +159,44 @@ impl<R: ErrorType, W: Write<Error = R::Error>> Write for Duplex<R, W> {
 
 /// Buffer/socket resources for one PPP link, borrowed by [`new_stack`] for
 /// the lifetime of the returned [`embassy_net::Stack`]. Hold this in a
-/// `static` (embassy-style) or on the stack of the task that owns the link.
+/// `'static` (e.g. `StaticCell`).
 ///
-/// `N_RX`/`N_TX` size `embassy-net-ppp`'s internal packet channel; `SOCK`
-/// sizes how many concurrent `embassy-net` sockets (TCP/UDP/DNS) the stack
-/// supports. The defaults are a reasonable starting point for a handful of
-/// concurrent connections.
-pub struct PppResources<const N_RX: usize = 4, const N_TX: usize = 4, const SOCK: usize = 4> {
+/// `N_RX`/`N_TX` size `embassy-net-ppp`'s internal packet channel; `POOL_COUNT`
+/// sizes how many packet buffers `embassy-net`'s `StaticPool` holds.
+pub struct PppResources<const N_RX: usize = 4, const N_TX: usize = 4, const POOL_COUNT: usize = 8> {
     ppp_state: embassy_net_ppp::State<N_RX, N_TX>,
-    stack_resources: embassy_net::StackResources<SOCK>,
+    stack_storage: embassy_net::StackStorage<'static>,
+    device_slot: core::mem::MaybeUninit<embassy_net_ppp::Device<'static>>,
+    pool: embassy_net::StaticPool<1514, POOL_COUNT>,
 }
 
-impl<const N_RX: usize, const N_TX: usize, const SOCK: usize> PppResources<N_RX, N_TX, SOCK> {
+impl<const N_RX: usize, const N_TX: usize, const POOL_COUNT: usize>
+    PppResources<N_RX, N_TX, POOL_COUNT>
+{
     pub const fn new() -> Self {
         Self {
             ppp_state: embassy_net_ppp::State::new(),
-            stack_resources: embassy_net::StackResources::new(),
+            stack_storage: embassy_net::StackStorage::new(),
+            device_slot: core::mem::MaybeUninit::uninit(),
+            pool: embassy_net::StaticPool::new(),
         }
     }
 }
 
-impl<const N_RX: usize, const N_TX: usize, const SOCK: usize> Default
-    for PppResources<N_RX, N_TX, SOCK>
+impl<const N_RX: usize, const N_TX: usize, const POOL_COUNT: usize> Default
+    for PppResources<N_RX, N_TX, POOL_COUNT>
 {
     fn default() -> Self {
         Self::new()
     }
 }
 
-/// Build an `embassy_net::Stack` driven by a PPP link over `resources`.
+/// Build an `embassy_net::Stack` and PPP [`embassy_net::iface::Iface`] driven by a PPP link over `resources`.
 ///
-/// Returns the `Stack` handle -- usable immediately (`dns_query`,
-/// `embassy_net::tcp::TcpSocket::new`, ...), though it won't have a route
-/// until the PPP link actually comes up -- plus the two background runners
+/// Returns the `Stack` handle, the PPP `Iface` handle, and the two background runners
 /// the caller must spawn as tasks:
 /// - `ppp_runner.run(transport, ppp_config, on_ipv4_up)`, where `on_ipv4_up`
-///   is typically `|status| stack.set_config_v4(ppp_ipv4_to_stack_config(status))`;
+///   is typically `|status| apply_ppp_ipv4_status(iface, status)`;
 /// - `net_runner.run()`.
 ///
 /// Both are non-terminating (`-> !` / `Result<Infallible, _>` that only
@@ -202,45 +204,54 @@ impl<const N_RX: usize, const N_TX: usize, const SOCK: usize> Default
 ///
 /// `seed` seeds TCP initial sequence numbers / ephemeral port selection --
 /// any reasonably-random `u64` (the RNG used for TLS is a fine source).
-pub fn new_stack<'d, const N_RX: usize, const N_TX: usize, const SOCK: usize>(
-    resources: &'d mut PppResources<N_RX, N_TX, SOCK>,
+pub fn new_stack<const N_RX: usize, const N_TX: usize, const POOL_COUNT: usize>(
+    resources: &'static mut PppResources<N_RX, N_TX, POOL_COUNT>,
     seed: u64,
 ) -> (
-    embassy_net::Stack<'d>,
-    embassy_net_ppp::Runner<'d>,
-    embassy_net::Runner<'d, embassy_net_ppp::Device<'d>>,
+    embassy_net::Stack<'static>,
+    embassy_net::iface::Iface<'static>,
+    embassy_net_ppp::Runner<'static>,
+    embassy_net::Runner<'static>,
 ) {
     let (device, ppp_runner) = embassy_net_ppp::new(&mut resources.ppp_state);
-    let (stack, net_runner) = embassy_net::new(
-        device,
-        embassy_net::Config::default(),
-        &mut resources.stack_resources,
-        seed,
-    );
-    (stack, ppp_runner, net_runner)
+    let (stack, net_runner) =
+        embassy_net::Stack::new(&mut resources.stack_storage, &mut resources.pool, seed);
+    let device_ref = resources.device_slot.write(device);
+    let iface = stack
+        .add_iface_borrowed(device_ref)
+        .expect("fresh Stack always has room for one PPP interface");
+    (stack, iface, ppp_runner, net_runner)
 }
 
-/// Convert the `Ipv4Status` delivered by `embassy_net_ppp::Runner::run`'s
-/// `on_ipv4_up` callback (once IPCP negotiation completes) into the
-/// `embassy_net::ConfigV4` needed for `Stack::set_config_v4`.
+/// Apply the `Ipv4Status` delivered by `embassy_net_ppp::Runner::run`'s
+/// `on_ipv4_up` callback (once IPCP negotiation completes) onto `iface` and its `Stack`.
 ///
-/// PPP is point-to-point, so the local address is given a `/32` prefix and
-/// the peer's negotiated address is used as the (only) route/gateway --
-/// there's no on-link subnet to speak of, unlike Ethernet/WiFi.
-///
-/// Returns `None` if the peer never negotiated a local IPv4 address (IPv4CP
-/// failed or was rejected).
-pub fn ppp_ipv4_to_stack_config(status: embassy_net_ppp::Ipv4Status) -> Option<embassy_net::ConfigV4> {
-    let address = status.address?;
-    let mut dns_servers = heapless::Vec::new();
+/// PPP is an IP-medium point-to-point link without ARP, so assigning prefix `/0`
+/// routes all IPv4 destinations directly out of `iface` even when the cellular peer
+/// omits `peer_address` during IPCP.
+pub fn apply_ppp_ipv4_status(
+    iface: embassy_net::iface::Iface<'_>,
+    status: embassy_net_ppp::Ipv4Status,
+) {
+    let Some(address) = status.address else {
+        return;
+    };
+    let mut dns_servers = heapless::Vec::<embassy_net::wire::IpAddr, 3>::new();
     for dns in status.dns_servers.into_iter().flatten() {
-        let _ = dns_servers.push(embassy_net::Ipv4Address::from(dns.octets()));
+        let _ = dns_servers.push(embassy_net::wire::IpAddr::V4(dns));
     }
-    Some(embassy_net::ConfigV4::Static(embassy_net::StaticConfigV4 {
-        address: embassy_net::Ipv4Cidr::new(embassy_net::Ipv4Address::from(address.octets()), 32),
-        gateway: status
-            .peer_address
-            .map(|a| embassy_net::Ipv4Address::from(a.octets())),
-        dns_servers,
-    }))
+    let _ = iface.set_ip_addrs([embassy_net::wire::IpCidr::new(address.into(), 0)]);
+    if let Some(peer) = status.peer_address {
+        let _ = iface
+            .stack()
+            .routes()
+            .add_default_ipv4_route(peer, iface.handle());
+    }
+    iface.stack().set_dns_servers(&dns_servers);
+}
+
+/// Clear negotiated IPv4 address and default route when a PPP session drops or pauses.
+pub fn clear_ppp_ipv4_status(iface: embassy_net::iface::Iface<'_>) {
+    let _ = iface.set_ip_addrs([]);
+    let _ = iface.stack().routes().remove_default_ipv4_route();
 }
